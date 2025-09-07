@@ -2,8 +2,8 @@ from Crypto.Cipher import AES
 from Crypto.Hash import CMAC
 from dataclasses import dataclass
 from typing import Optional, Dict, Any
-from .crypto_utils import decrypt_frmpayload, validate_mic
-from .mac_commands import parse_uplink_mac_commands, parse_downlink_mac_commands
+from crypto_utils import decrypt_frmpayload, validate_mic
+from mac_commands import parse_uplink_mac_commands, parse_downlink_mac_commands
 
 
 @dataclass
@@ -13,8 +13,8 @@ class LoRaWANPacket:
     RFU: int
     Major: int
     Direction: str
-    DevAddr: str
-    FCtrl: int
+    DevAddr: Optional[str] = None
+    FCtrl: Optional[int] = None
     ADR: Optional[int] = None
     ADRACKReq: Optional[int] = None
     ACK: Optional[int] = None
@@ -28,7 +28,9 @@ class LoRaWANPacket:
     DecryptedFRMPayload: Optional[str] = None
     MIC: Optional[str] = None
     MICValid: Optional[bool] = None
+    CalculatedMIC: Optional[str] = None
     MACCommands: Optional[Any] = None
+    ByteMap: Optional[Dict[str, Any]] = None
     # Join fields
     AppEUI: Optional[str] = None
     DevEUI: Optional[str] = None
@@ -42,7 +44,16 @@ class LoRaWANPacket:
 
 class LoRaWANDecoder:
     def decode_packet(self, packet: str, direction: Optional[str] = None, session_keys: Optional[Dict[str, bytes]] = None) -> LoRaWANPacket:
-        packet_bytes = bytes.fromhex(packet)
+        packet_str = packet.strip()
+        # Detect hex or binary (base64 or raw bytes)
+        if all(c in '0123456789abcdefABCDEF' for c in packet_str) and len(packet_str) % 2 == 0:
+            packet_bytes = bytes.fromhex(packet_str)
+        else:
+            try:
+                import base64
+                packet_bytes = base64.b64decode(packet_str)
+            except Exception:
+                packet_bytes = packet_str.encode('latin1')
         return self.parse_lorawan_packet(packet_bytes, direction, session_keys)
 
     def validate_packet(self, packet: str, direction: Optional[str] = None, session_keys: Optional[Dict[str, bytes]] = None) -> bool:
@@ -76,6 +87,13 @@ class LoRaWANDecoder:
             mic_valid = None
             if session_keys and 'NwkSKey' in session_keys:
                 mic_valid = validate_mic(packet_bytes, session_keys['NwkSKey'], None, None, 'uplink')
+            byte_map = {
+                'MHDR': [0, 1],
+                'AppEUI': [1, 9],
+                'DevEUI': [9, 17],
+                'DevNonce': [17, 19],
+                'MIC': [len(packet_bytes)-4, len(packet_bytes)]
+            }
             return LoRaWANPacket(
                 **mhdr_fields,
                 Direction="uplink",
@@ -83,7 +101,8 @@ class LoRaWANDecoder:
                 DevEUI=deveui,
                 DevNonce=devnonce,
                 MIC=mic,
-                MICValid=mic_valid
+                MICValid=mic_valid,
+                ByteMap=byte_map
             )
         # Handle Join Accept
         elif mtype == 1:  # Join Accept
@@ -101,6 +120,16 @@ class LoRaWANDecoder:
             mic_valid = None
             if session_keys and 'NwkSKey' in session_keys:
                 mic_valid = validate_mic(packet_bytes, session_keys['NwkSKey'], None, None, 'downlink')
+            byte_map = {
+                'MHDR': [0, 1],
+                'AppNonce': [1, 4],
+                'NetID': [4, 7],
+                'DevAddr': [7, 11],
+                'DLSettings': [11, 12],
+                'RxDelay': [12, 13],
+                'CFList': [13, len(packet_bytes)-4] if len(packet_bytes) > 16 else None,
+                'MIC': [len(packet_bytes)-4, len(packet_bytes)]
+            }
             return LoRaWANPacket(
                 **mhdr_fields,
                 Direction="downlink",
@@ -111,13 +140,12 @@ class LoRaWANDecoder:
                 RxDelay=rxdelay,
                 CFList=cflist,
                 MIC=mic,
-                MICValid=mic_valid
+                MICValid=mic_valid,
+                ByteMap=byte_map
             )
 
         # Determine direction from MType if not provided
         if direction is None:
-            # Uplink: 2 (Unconfirmed Data Up), 4 (Confirmed Data Up)
-            # Downlink: 3 (Unconfirmed Data Down), 5 (Confirmed Data Down)
             if mtype in [2, 4]:
                 direction = 'uplink'
             elif mtype in [3, 5]:
@@ -158,7 +186,6 @@ class LoRaWANDecoder:
                 "FOptsLen": fopts_len
             }
         else:
-            # Unknown direction, parse all bits
             adr = (fctrl >> 7) & 0x01
             adr_ack_req = (fctrl >> 6) & 0x01
             ack = (fctrl >> 5) & 0x01
@@ -175,23 +202,44 @@ class LoRaWANDecoder:
                 "FOptsLen": fopts_len
             }
         fcnt = int.from_bytes(packet_bytes[6:8], byteorder='little')
+        print(f"Decoder debug: FCnt int: {fcnt}, bytes: {fcnt.to_bytes(4, 'little').hex()}")
         fopts = packet_bytes[8:8+fopts_len]
         fport_idx = 8 + fopts_len
         fport = packet_bytes[fport_idx] if len(packet_bytes) > fport_idx + 1 else None
         frmpayload_start = fport_idx + 1
-        frmpayload_end = -4 if len(packet_bytes) > frmpayload_start + 4 else len(packet_bytes)
-        frmpayload = packet_bytes[frmpayload_start:frmpayload_end]
+        frmpayload_end = len(packet_bytes) - 4
+        frmpayload = packet_bytes[frmpayload_start:frmpayload_end] if frmpayload_start < frmpayload_end else b''
         mic = packet_bytes[-4:]
 
+        # Now define byte_map after all variables are set
+        byte_map = {
+            'MHDR': [0, 1],
+            'DevAddr': [1, 5],
+            'FCtrl': [5, 6],
+            'FCnt': [6, 8],
+            'FOpts': [8, 8+fopts_len],
+            'FPort': [fport_idx, fport_idx+1]
+        }
+        # Always add FRMPayload, even if empty
+        byte_map['FRMPayload'] = [frmpayload_start, frmpayload_end]
+        # Always add MIC last
+        byte_map['MIC'] = [len(packet_bytes)-4, len(packet_bytes)]
         decrypted_frmpayload = None
         mic_valid = None
+        calculated_mic = None
         if session_keys:
             # Use AppSKey for application payload, NwkSKey for MAC commands
             key = session_keys.get('AppSKey') if fport and fport != 0 else session_keys.get('NwkSKey')
             if key:
                 decrypted_frmpayload = decrypt_frmpayload(frmpayload, key, dev_addr, fcnt, direction)
             if 'NwkSKey' in session_keys:
-                mic_valid = validate_mic(packet_bytes, session_keys['NwkSKey'], dev_addr, fcnt, direction)
+                # Try to get both validation and calculated MIC
+                mic_result = validate_mic(packet_bytes, session_keys['NwkSKey'], dev_addr, fcnt, direction)
+                if isinstance(mic_result, tuple) and len(mic_result) == 2:
+                    mic_valid, calculated_mic = mic_result
+                else:
+                    mic_valid = mic_result
+                    calculated_mic = None
 
         if direction == 'uplink':
             mac_commands = parse_uplink_mac_commands(fopts)
@@ -200,6 +248,9 @@ class LoRaWANDecoder:
         else:
             mac_commands = []
 
+        # Remove duplicate 'RFU' from fctrl_fields if present in mhdr_fields
+        if 'RFU' in mhdr_fields and 'RFU' in fctrl_fields:
+            del fctrl_fields['RFU']
         return LoRaWANPacket(
             **mhdr_fields,
             Direction=direction,
@@ -212,5 +263,7 @@ class LoRaWANDecoder:
             DecryptedFRMPayload=decrypted_frmpayload.hex() if decrypted_frmpayload else None,
             MIC=mic.hex(),
             MICValid=mic_valid,
-            MACCommands=mac_commands
+            CalculatedMIC=calculated_mic.hex() if calculated_mic else None,
+            MACCommands=mac_commands,
+            ByteMap=byte_map
         )

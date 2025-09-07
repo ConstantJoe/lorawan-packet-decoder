@@ -16,7 +16,7 @@ def decrypt_frmpayload(frmpayload: bytes, key: bytes, dev_addr: bytes, fcnt: int
         block[0] = 0x01
         block[1:5] = b'\x00' * 4
         block[5] = direction_flag
-        block[6:10] = dev_addr[::-1]
+        block[6:10] = dev_addr
         block[10:14] = fcnt.to_bytes(4, 'little')
         block[14] = 0x00
         block[15] = i
@@ -27,23 +27,25 @@ def decrypt_frmpayload(frmpayload: bytes, key: bytes, dev_addr: bytes, fcnt: int
         out += bytes([a ^ b for a, b in zip(chunk, s[:end - start])])
     return bytes(out)
 
-def validate_mic(packet_bytes: bytes, key: bytes, dev_addr: bytes, fcnt: int, direction: str) -> bool:
+def validate_mic(packet_bytes: bytes, key: bytes, dev_addr: bytes, fcnt: int, direction: str) -> tuple:
     """
     LoRaWAN MIC validation using AES-CMAC as per spec.
+    Returns (is_valid, calculated_mic_bytes)
     """
     if not key or not dev_addr or fcnt is None:
-        return False
+        return (False, None)
     direction_flag = 0 if direction == 'uplink' else 1
     b0 = bytearray(16)
     b0[0] = 0x49
     b0[1:5] = b'\x00' * 4
     b0[5] = direction_flag
-    b0[6:10] = dev_addr[::-1]
+    b0[6:10] = dev_addr
     b0[10:14] = fcnt.to_bytes(4, 'little')
     b0[14] = 0x00
     b0[15] = len(packet_bytes) - 4
-    msg = b0 + packet_bytes[:-4]
     cobj = CMAC.new(key, ciphermod=AES)
-    cobj.update(msg)
+    cobj.update(b0)
+    cobj.update(packet_bytes[:-4])
     mic = cobj.digest()[:4]
-    return mic == packet_bytes[-4:]
+    is_valid = mic == packet_bytes[-4:]
+    return (is_valid, mic)
