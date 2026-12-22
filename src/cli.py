@@ -8,6 +8,7 @@ def main():
     parser.add_argument("packet", help="LoRaWAN packet as hex string, base64, or path to file containing data")
     parser.add_argument("--nwkskey", help="Network session key (hex)")
     parser.add_argument("--appskey", help="Application session key (hex)")
+    parser.add_argument("--appkey", help="Application key (hex), used for Join Request and Join Accept")
     parser.add_argument("--direction", choices=["uplink", "downlink"], help="Force packet direction")
     args = parser.parse_args()
 
@@ -37,6 +38,9 @@ def main():
         session_keys['NwkSKey'] = bytes.fromhex(args.nwkskey)
     if args.appskey:
         session_keys['AppSKey'] = bytes.fromhex(args.appskey)
+
+    if args.appkey:
+        session_keys['AppKey'] = bytes.fromhex(args.appkey)
 
     # Decode
     result = LoRaWANDecoder.parse_lorawan_packet(packet_bytes, direction=args.direction, session_keys=session_keys if session_keys else None)

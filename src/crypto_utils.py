@@ -49,3 +49,21 @@ def validate_mic(packet_bytes: bytes, key: bytes, dev_addr: bytes, fcnt: int, di
     mic = cobj.digest()[:4]
     is_valid = mic == packet_bytes[-4:]
     return (is_valid, mic)
+
+def decrypt_join_accept(packet_bytes: bytes, app_key: bytes) -> bytes:
+    """
+    Decrypts everything after the MHDR of a Join Accept, including the MIC.
+    The network server encrypts it with an AES *decrypt* operation, so that devices
+    only need AES encrypt. Undoing it is therefore an encrypt.
+    """
+    return packet_bytes[:1] + AES.new(app_key, AES.MODE_ECB).encrypt(packet_bytes[1:])
+
+def validate_join_mic(packet_bytes: bytes, app_key: bytes) -> tuple:
+    """
+    MIC validation for Join Request and (decrypted) Join Accept, as per LoRaWAN 1.0.x.
+    Returns (is_valid, calculated_mic_bytes)
+    """
+    cobj = CMAC.new(app_key, ciphermod=AES)
+    cobj.update(packet_bytes[:-4])
+    mic = cobj.digest()[:4]
+    return (mic == packet_bytes[-4:], mic)
